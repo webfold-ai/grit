@@ -338,3 +338,13 @@ Agents  Merge Failures  Work Wasted    Merge Failures  Work Wasted
 Licensed under the [Apache License, Version 2.0](LICENSE).
 
 Copyright (c) 2025-2026 RTK AI. All rights reserved.
+
+## Fork notice
+
+This repository is a fork of [rtk-ai/grit](https://github.com/rtk-ai/grit). The README above is upstream's and is unchanged. The licence is Apache-2.0 ([LICENSE](LICENSE)). Copyright belongs to RTK AI.
+
+What differs: nothing at the time of writing. The default branch matches upstream. The claims above, including "zero merge conflicts", are upstream's and were not tested by Webfold AI.
+
+## Security contact
+
+Report privately to upstream at rtk-ai/grit or to the owners of this fork. Do not open a public issue.
