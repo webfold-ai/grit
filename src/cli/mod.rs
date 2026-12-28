@@ -250,12 +250,26 @@ pub enum ConfigAction {
 
 /// Compute lock expiry locally from the LockEntry data, avoiding extra round-trips
 fn is_entry_expired_local(entry: &LockEntry) -> bool {
-    if let Ok(locked_at) = chrono::DateTime::parse_from_rfc3339(&entry.locked_at) {
-        let elapsed = chrono::Utc::now().signed_duration_since(locked_at);
-        elapsed.num_seconds() as u64 > entry.ttl_seconds
-    } else {
-        true
+    match parse_locked_at(&entry.locked_at) {
+        Some(locked_at) => {
+            let elapsed = chrono::Utc::now().signed_duration_since(locked_at);
+            // A lock whose timestamp is ahead of this clock (skew between hosts) is not expired by that.
+            elapsed.num_seconds().max(0) as u64 > entry.ttl_seconds
+        }
+        None => true,
     }
+}
+
+/// When a lock was taken, from how its backend wrote it: RFC 3339 (the S3 and Azure stores), or SQLite's
+/// `datetime('now')`, `YYYY-MM-DD HH:MM:SS` in UTC (the local store, whose own expiry check is SQL on that
+/// column). A timestamp in neither form is `None`.
+fn parse_locked_at(locked_at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(locked_at) {
+        return Some(at.with_timezone(&chrono::Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(locked_at, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|at| at.and_utc())
 }
 
 /// Validate agent/session identifiers to prevent path traversal and argument injection
@@ -1623,6 +1637,27 @@ mod tests {
     fn test_is_entry_expired_local_bad_timestamp() {
         let entry = make_entry("not-a-timestamp", 600);
         assert!(is_entry_expired_local(&entry));
+    }
+
+    // The local SQLite store writes `datetime('now')`: every local lock read as expired before.
+    #[test]
+    fn test_is_entry_expired_local_sqlite_datetime() {
+        let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let entry = make_entry(&now, 600);
+        assert!(!is_entry_expired_local(&entry));
+
+        let one_hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let entry = make_entry(&one_hour_ago, 60);
+        assert!(is_entry_expired_local(&entry));
+    }
+
+    #[test]
+    fn test_is_entry_expired_local_clock_ahead_is_not_expired() {
+        let soon = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        let entry = make_entry(&soon, 600);
+        assert!(!is_entry_expired_local(&entry));
     }
 
     // ── claim wait/backoff tests ──
