@@ -474,15 +474,23 @@ fn fleet_managed(path: &std::path::Path) -> bool {
     {
         return true;
     }
+    // Inspect both fetch and push destinations, including renamed remotes
+    // and additional push URLs. A standalone repo may have no remotes at all.
     let Ok(remote) = std::process::Command::new("git")
         .current_dir(path)
-        .args(["remote", "get-url", "--push", "--all", "origin"])
+        .args(["remote", "-v"])
         .output()
     else {
         return true;
     };
-    let url = String::from_utf8_lossy(&remote.stdout).to_ascii_lowercase();
-    url.contains("webfold-ai/") || url.contains("tasmanian-cloud/")
+    if !remote.status.success() {
+        return true;
+    }
+    let Ok(urls) = std::str::from_utf8(&remote.stdout) else {
+        return true;
+    };
+    let urls = urls.to_ascii_lowercase();
+    urls.contains("webfold-ai/") || urls.contains("tasmanian-cloud/")
 }
 fn fleet_gate(path: &std::path::Path, args: &[&str]) -> anyhow::Result<()> {
     let status = std::process::Command::new("/usr/local/bin/fleet-commit-guard")
@@ -525,6 +533,16 @@ mod tests {
             .output()
             .expect("git invocation failed");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn renamed_fleet_remote_requires_host_checks() {
+        let (root, _repo) = setup_repo_with_agent_commit();
+        git(&root, &["remote", "add", "upstream", "git@github.com:webfold-ai/grit.git"]);
+        git(&root, &["remote", "set-url", "--push", "upstream", "https://example.invalid/local"]);
+        assert!(fleet_managed(&root));
+        assert!(fleet_managed(&root.join("missing")));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Create an initialized git repo with one commit (auth.rs + wip.txt) and
