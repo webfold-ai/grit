@@ -131,13 +131,20 @@ impl GitRepo {
     /// Merge an agent's worktree branch back into the current branch.
     /// Uses a file lock to serialize merges (git can't handle concurrent merges).
     pub fn merge_worktree(&self, agent_id: &str) -> Result<()> {
-        let branch_name = format!("agent/{}", agent_id);
         let wt_path = self.grit_dir().join("worktrees").join(agent_id);
 
         if !wt_path.exists() {
             anyhow::bail!("Worktree does not exist for agent {}", agent_id);
         }
 
+        let managed = fleet_managed(&wt_path);
+        if managed {
+            fleet_gate(&wt_path, &["preflight"])?;
+            anyhow::ensure!(
+                !matches!(self.current_branch()?.as_str(), "main" | "master"),
+                "Protected target. Submit the agent branch for human review."
+            );
+        }
         // Commit any changes in the worktree
         let status_output = Command::new("git")
             .args(["status", "--porcelain"])
@@ -160,8 +167,13 @@ impl GitRepo {
                 );
             }
 
-            let commit_output = Command::new("git")
-                .args(["commit", "-m", &format!("grit: agent {} changes", agent_id)])
+            let mut commit = Command::new("git");
+            commit.arg("commit");
+            if managed {
+                commit.arg("-S");
+            }
+            let commit_output = commit
+                .args(["-m", &format!("grit: agent {} changes", agent_id)])
                 .current_dir(&wt_path)
                 .output()
                 .context("Failed to run git commit in worktree")?;
@@ -184,7 +196,7 @@ impl GitRepo {
         let _lock = self.acquire_file_lock(&lock_path)?;
 
         // Get current branch (session branch or main)
-        let current = self.current_branch()?;
+        let _current = self.current_branch()?;
 
         // Refuse to merge into a dirty main worktree. Running rebase/merge here
         // against uncommitted changes can leave the main repository in a broken
@@ -213,63 +225,25 @@ impl GitRepo {
             );
         }
 
-        // Rebase the agent branch on top of the current branch before merging so
-        // the agent's changes apply cleanly on top of other agents' work. The
-        // rebase MUST run inside the agent worktree: the branch is checked out
-        // there, so rebasing it from the main repo fails with "already used by
-        // worktree" and silently does nothing.
-        let rebase_output = Command::new("git")
-            .args(["rebase", &current])
+        // Preserve the verified history. Divergence requires an explicit integration decision.
+        let tip = Command::new("git")
+            .args(["rev-parse", "HEAD"])
             .current_dir(&wt_path)
             .output()?;
-
-        if !rebase_output.status.success() {
-            // Rebase failed (likely a conflict) — warn (so the operator knows
-            // the branch was not cleanly rebased), abort, and fall back to a
-            // plain merge, which surfaces the conflict explicitly below.
-            eprintln!(
-                "  warn: rebase of agent/{} onto {} failed; falling back to a direct merge: {}",
-                agent_id,
-                current,
-                String::from_utf8_lossy(&rebase_output.stderr).trim()
-            );
-            let _ = Command::new("git")
-                .args(["rebase", "--abort"])
-                .current_dir(&wt_path)
-                .output();
+        anyhow::ensure!(tip.status.success(), "Could not resolve worktree head");
+        let tip = std::str::from_utf8(&tip.stdout)?.trim();
+        if managed {
+            fleet_gate(&wt_path, &["check", tip])?;
         }
-
-        // Merge the agent branch into current branch
         let output = Command::new("git")
-            .args([
-                "merge",
-                "--no-ff",
-                &branch_name,
-                "-m",
-                &format!("grit: merge agent/{}", agent_id),
-            ])
+            .args(["merge", "--ff-only", tip])
             .current_dir(&self.root)
             .output()
             .context("Failed to run git merge")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            // Abort any failed merge state. If the abort itself fails, the main
-            // worktree may be left mid-merge — surface that in the error so the
-            // operator knows manual `git merge --abort` may be needed.
-            let abort = Command::new("git")
-                .args(["merge", "--abort"])
-                .current_dir(&self.root)
-                .output();
-            let abort_note = match abort {
-                Ok(o) if o.status.success() => String::new(),
-                Ok(o) => format!(
-                    " (warning: `git merge --abort` also failed: {}; the main worktree may be mid-merge)",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ),
-                Err(e) => format!(" (warning: could not run `git merge --abort`: {e}; the main worktree may be mid-merge)"),
-            };
-            anyhow::bail!("git merge failed: {}{}", stderr, abort_note);
+            anyhow::bail!("Fast-forward refused. Both branches preserved: {}", stderr);
         }
 
         Ok(())
@@ -408,24 +382,12 @@ impl GitRepo {
 
     /// Push session branch to remote and create PR via gh CLI
     pub fn push_and_create_pr(&self, branch: &str, title: &str, body: &str) -> Result<String> {
-        // Push to origin
-        let output = Command::new("git")
-            .args(["push", "-u", "origin", branch])
-            .current_dir(&self.root)
-            .output()
-            .context("Failed to push branch")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // "Everything up-to-date" is OK
-            if !stderr.contains("up-to-date") {
-                anyhow::bail!("git push failed: {}", stderr);
-            }
-        }
-
+        fleet_gate(&self.root, &["publish", branch])?;
         // Create PR via gh
         let output = Command::new("gh")
-            .args(["pr", "create", "--title", title, "--body", body])
+            .args([
+                "pr", "create", "--draft", "--head", branch, "--title", title, "--body", body,
+            ])
             .current_dir(&self.root)
             .output()
             .context("Failed to create PR (is `gh` installed?)")?;
@@ -504,6 +466,36 @@ impl Drop for FileLock {
     }
 }
 
+// Fleet-managed worktrees must use the host verifier. Preserve standalone local projects.
+fn fleet_managed(path: &std::path::Path) -> bool {
+    if std::path::Path::new("/etc/fleetsec")
+        .try_exists()
+        .unwrap_or(true)
+    {
+        return true;
+    }
+    let Ok(remote) = std::process::Command::new("git")
+        .current_dir(path)
+        .args(["remote", "get-url", "--push", "--all", "origin"])
+        .output()
+    else {
+        return true;
+    };
+    let url = String::from_utf8_lossy(&remote.stdout).to_ascii_lowercase();
+    url.contains("webfold-ai/") || url.contains("tasmanian-cloud/")
+}
+fn fleet_gate(path: &std::path::Path, args: &[&str]) -> anyhow::Result<()> {
+    let status = std::process::Command::new("/usr/local/bin/fleet-commit-guard")
+        .current_dir(path)
+        .args(args)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "Fleet signing policy refused this operation"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +554,19 @@ mod tests {
         git(&wt, &["commit", "-q", "-m", "edit login"]);
 
         (root, repo)
+    }
+
+    #[test]
+    fn divergence_preserves_both_heads() {
+        let (root, repo) = setup_repo_with_agent_commit();
+        git(&root, &["commit", "--allow-empty", "-m", "parallel"]);
+        let before = git_stdout(&root, &["rev-parse", "HEAD", "agent/a1"]);
+        assert!(repo.merge_worktree("a1").is_err());
+        assert_eq!(
+            before,
+            git_stdout(&root, &["rev-parse", "HEAD", "agent/a1"])
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
